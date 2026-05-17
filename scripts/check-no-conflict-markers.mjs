@@ -1,0 +1,107 @@
+#!/usr/bin/env node
+
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+function isBinaryBuffer(buffer) {
+  return buffer.includes(0);
+}
+
+export function findConflictMarkerLines(content) {
+  const lines = content.split(/\r?\n/u);
+  const matches = [];
+  for (const [index, line] of lines.entries()) {
+    if (
+      line.startsWith("<<<<<<< ") ||
+      line.startsWith("||||||| ") ||
+      line === "=======" ||
+      line.startsWith(">>>>>>> ")
+    ) {
+      matches.push(index + 1);
+    }
+  }
+  return matches;
+}
+
+export function listTrackedFiles(cwd = process.cwd()) {
+  try {
+    const output = execFileSync("git", ["ls-files", "-z"], {
+      cwd,
+      encoding: "utf8",
+    });
+    return output
+      .split("\0")
+      .filter(Boolean)
+      .map((relativePath) => path.join(cwd, relativePath));
+  } catch {
+    // Fallback: search for conflict markers in all files if not a git repo
+    const listFilesRecursive = (dir) => {
+      const results = [];
+      const list = fs.readdirSync(dir);
+      for (const file of list) {
+        if (file === "node_modules" || file === ".git" || file === ".artifacts") {
+          continue;
+        }
+        const filePath = path.join(dir, file);
+        const stat = fs.statSync(filePath);
+        if (stat && stat.isDirectory()) {
+          results.push(...listFilesRecursive(filePath));
+        } else {
+          results.push(filePath);
+        }
+      }
+      return results;
+    };
+    return listFilesRecursive(cwd);
+  }
+}
+
+export function findConflictMarkersInFiles(filePaths, readFile = fs.readFileSync) {
+  const violations = [];
+  for (const filePath of filePaths) {
+    let content;
+    try {
+      content = readFile(filePath);
+    } catch {
+      continue;
+    }
+    if (!Buffer.isBuffer(content)) {
+      content = Buffer.from(String(content));
+    }
+    if (isBinaryBuffer(content)) {
+      continue;
+    }
+    const lines = findConflictMarkerLines(content.toString("utf8"));
+    if (lines.length > 0) {
+      violations.push({
+        filePath,
+        lines,
+      });
+    }
+  }
+  return violations;
+}
+
+export async function main() {
+  const cwd = process.cwd();
+  const violations = findConflictMarkersInFiles(listTrackedFiles(cwd));
+  if (violations.length === 0) {
+    return;
+  }
+
+  console.error("Found unresolved merge conflict markers:");
+  for (const violation of violations) {
+    const relativePath = path.relative(cwd, violation.filePath) || violation.filePath;
+    console.error(`- ${relativePath}:${violation.lines.join(",")}`);
+  }
+  process.exitCode = 1;
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
